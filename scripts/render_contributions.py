@@ -9,10 +9,10 @@ from pathlib import Path
 from xml.sax.saxutils import escape
 
 QUERY = """
-query {
+query($from: DateTime!, $to: DateTime!) {
   user(login: "parasaf1") {
     repositories(privacy: PUBLIC, ownerAffiliations: OWNER) { totalCount }
-    contributionsCollection {
+    contributionsCollection(from: $from, to: $to) {
       contributionCalendar {
         totalContributions
         weeks { contributionDays { date contributionCount } }
@@ -25,26 +25,37 @@ BG = "#0b1728"
 PALETTE = ["#29263e", "#4b347d", "#7654bd", "#a38af6", "#61e2ef"]
 
 def load():
-    result = subprocess.run(["gh", "api", "graphql", "-f", "query=" + QUERY],
+    today = dt.datetime.now(dt.timezone.utc).date()
+    first = today - dt.timedelta(days=364)
+    start = first.isoformat() + "T00:00:00Z"
+    end = today.isoformat() + "T23:59:59Z"
+    result = subprocess.run(["gh", "api", "graphql", "-f", "query=" + QUERY,
+                             "-f", "from=" + start, "-f", "to=" + end],
                             check=True, capture_output=True, text=True, timeout=45)
     payload = json.loads(result.stdout)
     if payload.get("errors") or not payload.get("data", {}).get("user"):
         raise RuntimeError("GitHub contribution query failed")
     user = payload["data"]["user"]
     calendar = user["contributionsCollection"]["contributionCalendar"]
-    today = dt.datetime.now(dt.timezone.utc).date()
+    return parse_calendar(calendar, first, today), user["repositories"]["totalCount"], today
+
+
+def parse_calendar(calendar, first, today):
     dates = {}
     for week in calendar["weeks"]:
         for day in week["contributionDays"]:
             date = dt.date.fromisoformat(day["date"])
             count = day["contributionCount"]
-            if type(count) is not int or count < 0 or date in dates:
+            if type(count) is not int or count < 0:
                 raise ValueError("Unexpected calendar data")
-            if date <= today:
+            if first <= date <= today:
+                if date in dates:
+                    raise ValueError("Unexpected duplicate calendar date")
                 dates[date] = count
-    if not dates or len(dates) > 370:
-        raise ValueError("Unexpected calendar coverage")
-    return dates, user["repositories"]["totalCount"], today
+    expected = (today - first).days + 1
+    if len(dates) != expected:
+        raise ValueError(f"Unexpected calendar coverage: expected {expected} dates, got {len(dates)}")
+    return dates
 
 def metrics(dates, today):
     first, last = min(dates), max(dates)
@@ -114,6 +125,19 @@ def self_test():
     assert metrics({day:0}, day) == (0,0,0,0)
     for value in [stats(sample, 2, day), calendar(sample, day)]:
         ET.fromstring(value)
+    # Calendar responses may include padding dates outside the requested window.
+    start = day - dt.timedelta(days=364)
+    raw = [{"date": (start + dt.timedelta(days=i)).isoformat(), "contributionCount": 1}
+           for i in range(-3, 368)]
+    parsed = parse_calendar({"weeks": [{"contributionDays": raw}]}, start, day)
+    assert len(parsed) == 365 and min(parsed) == start and max(parsed) == day
+    for invalid in ([], raw[:100], raw + [raw[10]]):
+        try:
+            parse_calendar({"weeks": [{"contributionDays": invalid}]}, start, day)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Invalid calendar coverage was accepted")
     print("Contribution renderer self-test passed")
 
 if __name__ == "__main__":
